@@ -49,7 +49,7 @@ pub async fn run(app: &App, riot: &Riot, since: i64) -> Result<Summary> {
             };
             for part in &mut game.participants { part.tracked &= current.contains(part.puuid.as_str()); }
             // The ID can be listed by a player's history and still end outside the window by a few seconds.
-            if !game.participants.iter().any(|p| p.tracked) || game.ended_at >= until { summary.skipped += 1; continue; }
+            if !crate::highlights::ranked(&game) || !game.participants.iter().any(|p| p.tracked) || game.ended_at >= until { summary.skipped += 1; continue; }
             if app.store.import(&game, &value)? { summary.imported += 1 } else { summary.completed += 1 }
         }
         if !timeline && app.store.archived(id)?.0

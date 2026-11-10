@@ -21,7 +21,7 @@ impl Riot {
         token.set_sensitive(true);
         headers.insert("X-Riot-Token", token);
         let http = Client::builder().timeout(Duration::from_secs(20)).connect_timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none()).user_agent("rift-recap/0.1")
+            .redirect(reqwest::redirect::Policy::none()).user_agent(concat!("rift-recap/", env!("CARGO_PKG_VERSION")))
             .build().map_err(|_| anyhow::anyhow!("Cannot initialize Riot HTTP client"))?;
         Ok(Self { http, headers, platform: platform.into(), region: config::region(platform).ok_or_else(|| anyhow::anyhow!("Invalid platform"))?.into(), gate: Arc::new(Mutex::new(Instant::now())), spacing: Duration::from_millis(spacing_ms) })
     }
@@ -67,18 +67,20 @@ impl Riot {
         let v = self.get(host, &["riot", "account", "v1", "accounts", "by-riot-id", &player.game_name, &player.tag_line], &[], true).await?;
         Ok(v.and_then(|v| v["puuid"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)))
     }
+    /// The newest match IDs of every queue. The tracker needs them all: custom games have no
+    /// `type` of their own, so it filters by queue once a match is downloaded.
     pub async fn history(&self, puuid: &str, count: u8) -> Result<Vec<String>> {
         let value = self.get(&self.region, &["lol", "match", "v5", "matches", "by-puuid", puuid, "ids"], &[("count", count.to_string())], false).await?;
         serde_json::from_value(value.unwrap_or(Value::Null)).map_err(|_| anyhow::anyhow!("Invalid match history"))
     }
-    /// Up to `count` match IDs that started at or after `start` (Unix seconds).
+    /// Up to `count` ranked match IDs that started at or after `start` (Unix seconds).
     pub async fn history_since(&self, puuid: &str, start: i64, count: u8) -> Result<Vec<String>> {
-        let value = self.get(&self.region, &["lol", "match", "v5", "matches", "by-puuid", puuid, "ids"], &[("startTime", start.to_string()), ("count", count.to_string())], false).await?;
+        let value = self.get(&self.region, &["lol", "match", "v5", "matches", "by-puuid", puuid, "ids"], &[("type", "ranked".to_string()), ("startTime", start.to_string()), ("count", count.to_string())], false).await?;
         serde_json::from_value(value.unwrap_or(Value::Null)).map_err(|_| anyhow::anyhow!("Invalid match history"))
     }
-    /// One page (up to 100, newest first) of match IDs between `start` and `end` (Unix seconds), skipping `offset` IDs.
+    /// One page (up to 100, newest first) of ranked match IDs between `start` and `end` (Unix seconds), skipping `offset` IDs.
     pub async fn history_between(&self, puuid: &str, start: i64, end: i64, offset: u32) -> Result<Vec<String>> {
-        let query = [("startTime", start.to_string()), ("endTime", end.to_string()), ("start", offset.to_string()), ("count", "100".to_string())];
+        let query = [("type", "ranked".to_string()), ("startTime", start.to_string()), ("endTime", end.to_string()), ("start", offset.to_string()), ("count", "100".to_string())];
         let value = self.get(&self.region, &["lol", "match", "v5", "matches", "by-puuid", puuid, "ids"], &query, false).await?;
         serde_json::from_value(value.unwrap_or(Value::Null)).map_err(|_| anyhow::anyhow!("Invalid match history"))
     }

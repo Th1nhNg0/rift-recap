@@ -107,10 +107,11 @@ impl Handler {
             "lastgame" => {
                 let Some(game) = self.app.store.get_match(None)? else { return Ok(Reply::text(lang.t(Msg::NoGames))); };
                 let image = scoreboard_image(&self.app, &game).await;
+                let highlights = highlight_text(&self.app, &game);
                 let text = match self.app.store.setting(&format!("commentary/{}", game.id))? {
                     Some(text) => text,
                     // Imported or never-commented games get their AI commentary on first request.
-                    None if self.app.llm.is_some() && !game.remake => match ai_text(&self.app, &game).await {
+                    None if self.app.llm.is_some() && !game.remake => match ai_text(&self.app, &game, &highlights).await {
                         Ok(text) => { self.app.store.commentary_done(&game.id, Some(&text))?; text }
                         Err(error) => { warn!(%error, "Optional LLM commentary unavailable"); String::new() }
                     },
@@ -118,7 +119,7 @@ impl Handler {
                 };
                 // Commentary is optional; the text summary only stands in when the image could not be drawn.
                 let text = if text.is_empty() && image.is_none() { view::commentary(&game, lang) } else { text };
-                let text = highlights::join(&text, &highlight_text(&self.app, &game));
+                let text = highlights::join(&text, &highlights);
                 Ok(Reply { text, file: image.map(|data| (format!("scoreboard.{}", render::IMAGE_EXT), data)) })
             }
             "players" => {
@@ -313,8 +314,8 @@ pub async fn register(http: &Http, guild: u64) -> Result<()> {
 pub async fn delivery_worker(app: Arc<App>, http: Arc<Http>) -> Result<()> {
     loop {
         if let Some(delivery) = app.store.next_delivery()? {
-            if deliver(&app, &http, &delivery).await.is_err() {
-                warn!("Discord delivery failed; retained for retry");
+            if let Err(error) = deliver(&app, &http, &delivery).await {
+                warn!(%error, "Discord delivery failed; retained for retry");
                 app.store.defer_delivery(delivery.id)?;
             }
         } else { sleep(Duration::from_secs(2)).await; }
@@ -361,11 +362,12 @@ async fn deliver(app: &App, http: &Http, delivery: &crate::store::Delivery) -> R
     Ok(())
 }
 
-/// The AI commentary for a game, bounded to one Discord message.
-async fn ai_text(app: &App, game: &Match) -> Result<String> {
+/// The AI commentary for a game, bounded to one Discord message. `highlights` is the game's
+/// highlight text: finding it scans the whole match history, so callers compute it once and reuse it.
+async fn ai_text(app: &App, game: &Match, highlights: &str) -> Result<String> {
     let llm = app.llm.as_ref().ok_or_else(|| anyhow::anyhow!("LLM is not enabled"))?;
     let recent = app.store.recent_commentary(&game.id, 6)?;
-    let highlights: Vec<String> = highlight_text(app, game).lines().map(str::to_owned).collect();
+    let highlights: Vec<String> = highlights.lines().map(str::to_owned).collect();
     Ok(view::limit(&llm.enhance(game, app.cfg.language, &recent, &highlights).await?, 2000))
 }
 
@@ -373,12 +375,13 @@ pub async fn commentary_worker(app: Arc<App>, http: Arc<Http>) -> Result<()> {
     if app.llm.is_none() { std::future::pending::<()>().await; return Ok(()); }
     loop {
         if let Some(game) = app.store.next_commentary()? {
-            let text = ai_text(&app, &game).await;
+            let highlights = highlight_text(&app, &game);
+            let text = ai_text(&app, &game, &highlights).await;
             if let Err(error) = &text { warn!(%error, "Optional LLM commentary unavailable"); }
             if let Ok(text) = text {
                 if let Some((channel, message)) = app.store.message(&game.id)? {
                     // Only content changes; the scoreboard image stays attached.
-                    let content = highlights::join(&text, &highlight_text(&app, &game));
+                    let content = highlights::join(&text, &highlights);
                     if ChannelId::new(channel).edit_message(&http, MessageId::new(message), EditMessage::new().content(&content).allowed_mentions(mentions())).await.is_ok() {
                         app.store.commentary_done(&game.id, Some(&text))?;
                     } else { app.store.commentary_done(&game.id, None)?; warn!("Optional commentary edit failed; factual result retained"); }

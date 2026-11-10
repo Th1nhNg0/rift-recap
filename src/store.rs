@@ -200,12 +200,12 @@ impl Store {
     pub fn get_match(&self, id: Option<&str>) -> Result<Option<Match>> {
         let row: Option<String> = if let Some(id) = id {
             self.db()?.query_row("SELECT data FROM matches WHERE id=?", [id], |r| r.get(0)).optional()?
-        } else { self.db()?.query_row("SELECT data FROM matches ORDER BY ended_at DESC LIMIT 1", [], |r| r.get(0)).optional()? };
+        } else { self.db()?.query_row(&format!("SELECT data FROM matches WHERE {RANKED} OR {IN_HOUSE} ORDER BY ended_at DESC LIMIT 1"), [], |r| r.get(0)).optional()? };
         row.map(|s| decode(&s)).transpose()
     }
     pub fn matches(&self, start: i64, end: i64) -> Result<Vec<Match>> {
         let db = self.db()?;
-        let mut q = db.prepare("SELECT data FROM matches WHERE ended_at>? AND ended_at<=? ORDER BY ended_at")?;
+        let mut q = db.prepare(&format!("SELECT data FROM matches WHERE ended_at>? AND ended_at<=? AND {RANKED} ORDER BY ended_at"))?;
         q.query_map(params![start, end], |r| r.get::<_, String>(0))?.map(|s| decode(&s?)).collect()
     }
     /// Visit normalized matches in the same order as `matches`, retaining only
@@ -213,7 +213,7 @@ impl Store {
     /// mutex is held until the scan returns.
     pub fn visit_matches(&self, start: i64, end: i64, mut visit: impl FnMut(&Match)) -> Result<()> {
         let db = self.db()?;
-        let mut q = db.prepare("SELECT data FROM matches WHERE ended_at>? AND ended_at<=? ORDER BY ended_at")?;
+        let mut q = db.prepare(&format!("SELECT data FROM matches WHERE ended_at>? AND ended_at<=? AND {RANKED} ORDER BY ended_at"))?;
         let rows = q.query_map(params![start, end], |r| r.get::<_, String>(0))?;
         for row in rows {
             let game: Match = decode(&row?)?;
@@ -291,6 +291,12 @@ impl Store {
         Ok(())
     }
 }
+/// Only ranked Solo/Duo and Flex games are counted. Databases written before the tracker
+/// skipped other queues still hold normals and ARAM; every match read leaves them out.
+const RANKED: &str = "json_extract(data,'$.queue') IN (420,440)";
+/// A posted custom game: more than five tracked players (`highlights::IN_HOUSE_PLAYERS`). It is the
+/// latest game when it is the newest, but stays out of reports, streaks and matchup records.
+const IN_HOUSE: &str = "(json_extract(data,'$.queue')=0 AND (SELECT COUNT(*) FROM json_each(data,'$.participants') WHERE json_extract(value,'$.tracked'))>=6)";
 fn encode<T: Serialize>(value: &T) -> Result<String> { Ok(serde_json::to_string(value)?) }
 fn decode<T: DeserializeOwned>(text: &str) -> Result<T> { serde_json::from_str(text).map_err(|_| anyhow::anyhow!("Invalid stored data")) }
 fn gzip(value: &Value) -> Result<Vec<u8>> {
@@ -382,7 +388,7 @@ mod tests {
     #[test]
     fn import_archives_quietly_and_is_idempotent() -> Result<()> {
         let store = Store::open(Path::new(":memory:"))?;
-        let game = Match { id: "TEST_OLD".into(), ended_at: now() - 90 * 86400, duration: 1800, ..Default::default() };
+        let game = Match { id: "TEST_OLD".into(), queue: 420, ended_at: now() - 90 * 86400, duration: 1800, ..Default::default() };
         let raw = serde_json::json!({"metadata":{"matchId":"TEST_OLD"}});
         assert_eq!(store.archived(&game.id)?, (false, false, false));
         assert!(store.import(&game, &raw)?);
@@ -393,6 +399,19 @@ mod tests {
         assert!(store.next_delivery()?.is_none());
         assert!(store.next_commentary()?.is_none());
         assert_eq!(store.matches(game.ended_at - 1, game.ended_at)?.len(), 1);
+        // A normal game left by an older version stays archived but is never read back.
+        let normal = Match { id: "TEST_NORMAL".into(), queue: 430, ..game.clone() };
+        assert!(store.import(&normal, &raw)?);
+        assert_eq!(store.matches(game.ended_at - 1, game.ended_at)?.len(), 1);
+        assert_eq!(store.get_match(None)?.unwrap().id, game.id);
+        // An in-house custom game is the latest game, yet no report window counts it; a custom game
+        // with too few tracked players is neither.
+        let seat = |tracked| crate::model::Participant { tracked, ..Default::default() };
+        let small = Match { id: "TEST_SMALL".into(), queue: 0, ended_at: game.ended_at + 20, participants: (0..10).map(|i| seat(i < 3)).collect(), ..game.clone() };
+        let house = Match { id: "TEST_HOUSE".into(), queue: 0, ended_at: game.ended_at + 10, participants: (0..10).map(|_| seat(true)).collect(), ..game.clone() };
+        assert!(store.import(&small, &raw)? && store.import(&house, &raw)?);
+        assert_eq!(store.get_match(None)?.unwrap().id, house.id);
+        assert_eq!(store.matches(game.ended_at - 1, game.ended_at + 60)?.len(), 1);
         store.save_timeline(&game.id, &raw)?;
         assert_eq!(store.archived(&game.id)?, (true, true, true));
         Ok(())

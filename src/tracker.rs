@@ -1,4 +1,4 @@
-use crate::{App, model::{Match, Player, now}, reports};
+use crate::{App, highlights, model::{Match, Player, now}, reports};
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -147,8 +147,8 @@ impl Tracker {
     async fn finish(&self, mut m: Match) -> Result<()> {
         if self.app.store.seen(&m.id)? { return Ok(()); }
         let current: HashSet<String> = self.app.store.players()?.into_iter().map(|p| p.puuid).collect();
+        if !accept(&mut m, &current) { return self.app.store.discard(&m.id); }
         for part in &mut m.participants {
-            part.tracked &= current.contains(&part.puuid);
             if !part.tracked || !matches!(m.queue, 420 | 440) { continue; }
             // The newest snapshot at or before the start, trusted from the last confirmed lookup.
             part.rank_before = before_rank(&self.app.store, &part.puuid, m.queue, m.started_at, self.since);
@@ -210,6 +210,18 @@ impl Tracker {
     }
 }
 
+/// Whether a finished game is posted, after reducing `tracked` to the current roster. Ranked
+/// Solo/Duo and Flex always are. A custom game is when more than five roster players are in it,
+/// and then all ten players are marked tracked, so the scoreboard and the commentary cover both
+/// teams. Every other queue is dropped.
+fn accept(m: &mut Match, roster: &HashSet<String>) -> bool {
+    for part in &mut m.participants { part.tracked &= roster.contains(&part.puuid); }
+    if highlights::ranked(m) { return true; }
+    if !highlights::custom(m) || m.participants.iter().filter(|p| p.tracked).count() < highlights::IN_HOUSE_PLAYERS { return false; }
+    for part in &mut m.participants { part.tracked = true; }
+    true
+}
+
 /// The newest rank snapshot at or before the start, trusted from the end of the account's last
 /// accounted game. An older snapshot may predate games played while the bot was down, which would
 /// fold several games into one LP change. A process start (`since`) only bounds an account with no
@@ -235,6 +247,27 @@ mod tests {
 
     fn snapshot(store: &crate::store::Store, puuid: &str, at: i64, lp: i64) {
         store.snapshot(puuid, &Rank { queue: 420, tier: "EMERALD".into(), division: "I".into(), lp }, at).unwrap();
+    }
+
+    #[test]
+    fn only_ranked_games_and_in_house_customs_are_accepted() {
+        use crate::model::Participant;
+        let roster: HashSet<String> = (0..7).map(|i| format!("friend{i}")).collect();
+        // `friends` roster players, the rest strangers; one stale `tracked` flag on a stranger.
+        let game = |queue: u16, friends: usize| Match { queue, participants: (0..10).map(|i| Participant {
+            puuid: if i < friends { format!("friend{i}") } else { format!("guest{i}") }, tracked: i < friends || i == 9, ..Default::default() }).collect(), ..Default::default() };
+        let tracked = |m: &Match| m.participants.iter().filter(|p| p.tracked).count();
+
+        let mut ranked = game(420, 2);
+        assert!(accept(&mut ranked, &roster));
+        assert_eq!(tracked(&ranked), 2);
+        for queue in [400, 430, 450, 490, 1700] { assert!(!accept(&mut game(queue, 7), &roster)); }
+        // Five friends are one premade team, not an in-house game.
+        assert!(!accept(&mut game(0, 5), &roster));
+        // Six or more: posted, and all ten players are analysed.
+        let mut custom = game(0, 6);
+        assert!(accept(&mut custom, &roster));
+        assert_eq!(tracked(&custom), 10);
     }
 
     #[test]

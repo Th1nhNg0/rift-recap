@@ -333,20 +333,37 @@ pub(crate) fn periods(date: chrono::NaiveDate, monthly: bool) -> Vec<Period> {
 pub fn notice(report: Report, lang: Lang) -> Notice { Notice::Report { text: report.text(lang), report: Some(report) } }
 
 
+/// A missed report slot is still served this long after its time, so a restart or an outage
+/// around the configured minute does not cost the day's (or the month's) report.
+const CATCH_UP_SECS: i64 = 12 * 3600;
+/// A slot served this soon counts as on time and reports up to the present moment.
+const ON_TIME_SECS: i64 = 300;
+
+/// The newest report slot at or before `time`: its local date and its Unix time. Today's once the
+/// configured time has passed, otherwise yesterday's. `None` when that local time does not exist.
+pub(crate) fn slot(time: chrono::DateTime<chrono_tz::Tz>, hour: u32, minute: u32) -> Option<(chrono::NaiveDate, i64)> {
+    let today = time.date_naive();
+    let date = if (time.hour(), time.minute()) >= (hour, minute) { today } else { today.pred_opt()? };
+    let at = time.timezone().from_local_datetime(&date.and_hms_opt(hour, minute, 0)?).earliest()?.timestamp();
+    Some((date, at))
+}
+
 pub async fn scheduler(app: Arc<App>) -> Result<()> {
     let timezone = app.cfg.reports.timezone.parse::<chrono_tz::Tz>()?;
     loop {
         let result: Result<()> = async {
             let time = chrono::Utc::now().with_timezone(&timezone);
             let enabled = app.store.setting("rank_enabled")?.map(|s| s == "1").unwrap_or(app.cfg.reports.enabled);
-            let due = (time.hour(), time.minute()) >= (app.cfg.reports.hour, app.cfg.reports.minute);
-            let day = time.date_naive().to_string();
-            if enabled && due && app.channel(true)? != 0 && app.store.setting("last_report")?.as_deref() != Some(&day) {
+            let Some((date, at)) = slot(time, app.cfg.reports.hour, app.cfg.reports.minute) else { return Ok(()) };
+            let late = time.timestamp() - at;
+            let day = date.to_string();
+            if enabled && late <= CATCH_UP_SECS && app.channel(true)? != 0 && app.store.setting("last_report")?.as_deref() != Some(&day) {
                 refresh_ranks(&app).await?;
-                let due_periods = periods(time.date_naive(), app.cfg.reports.monthly);
+                // A late report ends at its slot, so it covers the same window it would have on time.
+                let end = if late <= ON_TIME_SECS { now() } else { at };
                 let mut queued = Vec::new();
-                for &period in &due_periods {
-                    if let Some(report) = build(&app, period)? { queued.push((format!("report/{day}/{}", period.key()), notice(report, app.cfg.language))); }
+                for period in periods(date, app.cfg.reports.monthly) {
+                    if let Some(report) = build_at(&app, period, end)? { queued.push((format!("report/{day}/{}", period.key()), notice(report, app.cfg.language))); }
                 }
                 app.store.schedule_reports(&day, &queued)?;
             }

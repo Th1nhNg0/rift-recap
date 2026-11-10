@@ -22,6 +22,10 @@ const MAX_LINES: usize = 4;
 
 /// Ranked Solo/Duo and Flex: the only queues whose streaks count.
 pub fn ranked(m: &Match) -> bool { matches!(m.queue, 420 | 440) }
+/// Roster players a custom game needs before it is posted: more than five, so friends sit on both teams.
+pub const IN_HOUSE_PLAYERS: usize = 6;
+/// A custom game (Riot queue 0).
+pub fn custom(m: &Match) -> bool { m.queue == 0 }
 /// Summoner's Rift with two teams of five, where a matchup against a champion means something.
 /// Payloads stored before `mode` existed fall back to the queue.
 pub fn rift(m: &Match) -> bool {

@@ -31,6 +31,7 @@ impl Lang {
     pub fn queue(self, id: u16) -> String {
         let vi = self == Lang::Vi;
         match id {
+            0 => if vi { "Tùy chọn" } else { "Custom" },
             400 => if vi { "Thường (Cấm Chọn)" } else { "Normal Draft" },
             420 => "Solo/Duo",
             430 => if vi { "Thường (Chọn Ẩn)" } else { "Normal Blind" },

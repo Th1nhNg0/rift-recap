@@ -125,6 +125,20 @@ fn mvp_requires_a_real_sample() {
 }
 
 #[test]
+fn report_slot_is_the_newest_scheduled_time() {
+    use chrono::{NaiveDate, TimeZone};
+    let tz: chrono_tz::Tz = "Asia/Ho_Chi_Minh".parse().unwrap();
+    let at = |d: u32, h: u32, m: u32| tz.with_ymd_and_hms(2026, 11, d, h, m, 0).unwrap();
+    let day = |d: u32| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+    // On time, and for the rest of that minute.
+    assert_eq!(reports::slot(at(10, 23, 59), 23, 59), Some((day(10), at(10, 23, 59).timestamp())));
+    // Before today's time the newest slot is yesterday's: a bot that was down at 23:59 still owes it.
+    assert_eq!(reports::slot(at(11, 0, 0), 23, 59), Some((day(10), at(10, 23, 59).timestamp())));
+    assert_eq!(reports::slot(at(11, 23, 58), 23, 59), Some((day(10), at(10, 23, 59).timestamp())));
+    assert_eq!(reports::slot(at(11, 9, 30), 9, 30), Some((day(11), at(11, 9, 30).timestamp())));
+}
+
+#[test]
 fn scheduled_report_periods_cascade() {
     use chrono::NaiveDate;
     // Ordinary weekday (Wednesday): daily only.

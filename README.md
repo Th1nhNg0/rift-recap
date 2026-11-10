@@ -154,7 +154,7 @@ New players are baselined silently the first time they are seen, so the bot neve
 
 ## Reports
 
-The daily report posts every day. Sundays add the weekly report, and the last day of the month posts the monthly and weekly reports alongside the daily one. They follow `reports.hour:minute` (default 23:59 in `reports.timezone`) and go to the channel set with `/config rankchannel`; `/config rankreport` posts one on demand. Each report is sent as an image, with its text version as a fallback.
+The daily report posts every day. Sundays add the weekly report, and the last day of the month posts the monthly and weekly reports alongside the daily one. They follow `reports.hour:minute` (default 23:59 in `reports.timezone`) and go to the channel set with `/config rankchannel`; `/config rankreport` posts one on demand. If the bot was down or restarting at that minute, the report is posted when it is back, up to 12 hours late, and still covers the period up to the scheduled time. Each report is sent as an image, with its text version as a fallback.
 
 
 ### MVP of the month
@@ -173,14 +173,14 @@ Up to four lines are posted under each scoreboard, and stay there when the AI co
 |---|---|
 | 🎉 / 💀 New tier | A ranked game moves a player into a new tier, up or down |
 | 🏆 Pentakill | Every pentakill |
-| 🔥 / 📉 Streak | 3, 5, 7 and 10 ranked wins or losses in a row, then every fifth game. Normals, ARAM and remakes neither extend nor break a streak |
+| 🔥 / 📉 Streak | 3, 5, 7 and 10 ranked wins or losses in a row, then every fifth game. Remakes neither extend nor break a streak |
 | 🧊 / 🌤️ Streak over | A run of 5 or more ends |
 | 😈 Nemesis | A loss on Summoner's Rift to a champion the player has lost to at least 70% of the time over 5+ games |
 | ⚡ First quadra | The first quadra kill on record |
 | 🎖️ Champion games | The 25th, 50th, 100th game on a champion, then every hundredth |
 | 📈 Personal best | Most kills or damage in a game mode, after at least 20 earlier games in it |
 
-`/nemesis` counts every stored Summoner's Rift game and lists champions with at least 5 games against them. The monthly card adds **Longest win streak** (3+ ranked wins), **Nemesis of the month** (the worst record against one champion, 3+ games) and **Favourite victim** (the best). Turn the lines off with `highlights.enabled = false`.
+`/nemesis` counts every stored ranked game and lists champions with at least 5 games against them. The monthly card adds **Longest win streak** (3+ ranked wins), **Nemesis of the month** (the worst record against one champion, 3+ games) and **Favourite victim** (the best). Turn the lines off with `highlights.enabled = false`.
 
 ## Configuration
 
@@ -270,7 +270,7 @@ flowchart LR
     L --> D
 ```
 
-The tracker polls match history for your roster, stores every new game together with rank snapshots, and queues a post in a transactional outbox, so a crash or a Discord outage never loses a result. The renderer draws SVG and rasterises it in-process.
+The tracker polls match history for your roster and keeps ranked games (Solo/Duo and Flex), plus custom games with more than five roster players in them; every other queue is ignored. In such a custom game all ten players, on both teams, get the scoreboard treatment and a commentary line, but the game stays out of reports, streaks and matchup records. Each kept game is stored together with rank snapshots, and the tracker queues a post in a transactional outbox, so a crash or a Discord outage never loses a result. The renderer draws SVG and rasterises it in-process.
 
 ## FAQ
 
