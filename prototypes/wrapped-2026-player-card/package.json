@@ -1,0 +1,16 @@
+{
+  "name": "wrapped-2026-prototype-player-card",
+  "private": true,
+  "description": "PROTOTYPE, throwaway: three player-card variants for Wrapped 2026 (issue #7)",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.549",
+    "@remotion/google-fonts": "^4.0.549",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "^4.0.549"
+  }
+}
