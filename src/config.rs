@@ -56,6 +56,8 @@ pub struct Llm {
     pub send_names: bool,
     /// Optional reasoning effort for models that support it (`low`, `medium`, `high`...); the provider default when unset.
     pub reasoning_effort: Option<String>,
+    /// Output limit per request, reasoning tokens included; sized for a model that does not reason when unset.
+    pub max_tokens: Option<u32>,
     /// Hermes gateway only: the upstream provider that serves `model` (e.g. `openai-codex`). Without it Hermes uses its default model.
     pub upstream_provider: Option<String>,
 }
@@ -86,7 +88,7 @@ impl Default for Reports {
     fn default() -> Self { Self { enabled: true, monthly: true, timezone: "Asia/Ho_Chi_Minh".into(), hour: 23, minute: 59 } }
 }
 impl Default for Llm {
-    fn default() -> Self { Self { enabled: false, provider: "openrouter".into(), model: String::new(), base_url: "https://openrouter.ai/api/v1".into(), timeout_secs: 15, prompt_file: None, send_names: false, reasoning_effort: None, upstream_provider: None } }
+    fn default() -> Self { Self { enabled: false, provider: "openrouter".into(), model: String::new(), base_url: "https://openrouter.ai/api/v1".into(), timeout_secs: 15, prompt_file: None, send_names: false, reasoning_effort: None, max_tokens: None, upstream_provider: None } }
 }
 impl Default for Highlights {
     fn default() -> Self { Self { enabled: true } }

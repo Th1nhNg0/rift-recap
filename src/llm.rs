@@ -5,7 +5,10 @@ use serde_json::{Map, Value, json};
 use std::{fs, time::Duration};
 
 /// Optional commentary through any OpenAI-compatible Chat Completions endpoint.
-pub struct Commentator { http: Client, url: Url, key: Option<HeaderValue>, model: String, timeout: Duration, style: Option<String>, names: bool, options: Map<String, Value> }
+pub struct Commentator { http: Client, url: Url, key: Option<HeaderValue>, model: String, timeout: Duration, style: Option<String>, names: bool, options: Map<String, Value>, opencode: bool }
+
+/// Names this bot to the provider instead of an HTTP library.
+const USER_AGENT: &str = concat!("rift-recap/", env!("CARGO_PKG_VERSION"));
 
 /// Fallback persona when no `llm.prompt_file` is configured.
 const DEFAULT_STYLE: &str = "Write like a friend in a group chat about League of Legends: light-hearted, playful teasing of the gameplay only, never of region, gender, appearance or family. Praise real standouts and mock real mistakes, always backed by the numbers.";
@@ -26,6 +29,7 @@ impl Commentator {
     fn new(cfg: &Llm, key: &str) -> Result<Self> {
         ensure!(!cfg.model.trim().is_empty(), "llm.model is empty");
         ensure!((1..=600).contains(&cfg.timeout_secs), "llm.timeout_secs must be 1..600");
+        ensure!(cfg.max_tokens.is_none_or(|n| (500..=64_000).contains(&n)), "llm.max_tokens must be 500..64000");
         let base = cfg.base_url.trim().trim_end_matches('/');
         let url = Url::parse(&format!("{base}/chat/completions")).map_err(|_| anyhow::anyhow!("Invalid llm.base_url"))?;
         ensure!(url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none(), "llm.base_url must not contain credentials, query or fragment");
@@ -41,7 +45,7 @@ impl Commentator {
             Some(value)
         };
         let timeout = Duration::from_secs(cfg.timeout_secs);
-        let http = Client::builder().timeout(timeout).connect_timeout(Duration::from_secs(5))
+        let http = Client::builder().user_agent(USER_AGENT).timeout(timeout).connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| anyhow::anyhow!("Cannot create LLM HTTP client"))?;
         let style = match &cfg.prompt_file {
             Some(path) => {
@@ -51,7 +55,7 @@ impl Commentator {
             }
             None => None,
         };
-        Ok(Self { http, url, key, model: cfg.model.trim().to_owned(), timeout, style, names: cfg.send_names, options: request_options(cfg)? })
+        Ok(Self { http, url, key, model: cfg.model.trim().to_owned(), timeout, style, names: cfg.send_names, options: request_options(cfg)?, opencode: cfg.provider.trim().eq_ignore_ascii_case("opencode") })
     }
     pub async fn enhance(&self, m: &Match, lang: Lang, recent: &[String], highlights: &[String]) -> Result<String> {
         tokio::time::timeout(self.timeout, self.request(m, lang, recent, highlights)).await.map_err(|_| anyhow::anyhow!("LLM deadline exceeded"))?
@@ -68,6 +72,8 @@ impl Commentator {
         if let Some(body) = payload.as_object_mut() { body.extend(self.options.clone()); }
         let mut request = self.http.post(self.url.clone()).json(&payload);
         if let Some(key) = &self.key { request = request.header("Authorization", key.clone()); }
+        // OpenCode refuses a request without a session ID; each match is one conversation, so a retry keeps its ID.
+        if self.opencode { request = request.header("x-opencode-session", format!("rift-recap-{}", m.id)); }
         let response = request.send().await.map_err(|_| anyhow::anyhow!("LLM network request failed"))?;
         ensure!(response.status().is_success(), "LLM provider returned HTTP {}", response.status().as_u16());
         let response: Value = serde_json::from_slice(&bounded_body(response, 256 * 1024).await?).map_err(|_| anyhow::anyhow!("Invalid LLM response"))?;
@@ -87,7 +93,7 @@ impl Commentator {
         Ok(out.join("\n") + &key.unwrap_or_default())
     }
 }
-/// Extra request fields: the reasoning effort, and for a Hermes gateway the upstream provider.
+/// Extra request fields: the reasoning effort, an output limit that replaces the default, and for a Hermes gateway the upstream provider.
 /// Hermes reads the effort from `model_options` and honours `model` only next to an explicit `provider`.
 fn request_options(cfg: &Llm) -> Result<Map<String, Value>> {
     let clean = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -98,6 +104,7 @@ fn request_options(cfg: &Llm) -> Result<Map<String, Value>> {
         if hermes { out.insert("model_options".into(), json!({ "reasoning_effort": effort })); }
         else { out.insert("reasoning_effort".into(), json!(effort)); }
     }
+    if let Some(limit) = cfg.max_tokens { out.insert("max_tokens".into(), json!(limit)); }
     if let Some(provider) = clean(&cfg.upstream_provider) {
         ensure!(hermes, "llm.upstream_provider is only used with provider = \"hermes\"");
         ensure!(provider.len() <= 64 && provider.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)), "llm.upstream_provider is not a provider id");
@@ -336,5 +343,45 @@ mod tests {
         assert!(request_options(&cfg("openrouter", None, None)).unwrap().is_empty());
         assert!(request_options(&cfg("hermes", Some("turbo"), None)).is_err());
         assert!(request_options(&cfg("openrouter", None, Some("openai-codex"))).is_err());
+    }
+
+    /// Runs one commentary request against a local server and returns the raw request it received.
+    async fn sent_request(cfg: crate::config::Llm) -> String {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", server.local_addr().unwrap());
+        let received = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let (mut data, mut chunk) = (Vec::new(), [0; 4096]);
+            loop {
+                let text = String::from_utf8_lossy(&data).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap();
+                    if body.len() >= length { break; }
+                }
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0, "request ended early");
+                data.extend_from_slice(&chunk[..read]);
+            }
+            let reply = json!({ "choices": [{ "finish_reason": "stop", "message": { "content": "{\"players\":[{\"player\":1,\"title\":\"t\",\"comment\":\"ok\",\"emoji\":\"\"}]}" } }] }).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            String::from_utf8(data).unwrap()
+        });
+        let client = Commentator::new(&crate::config::Llm { model: "test-model".into(), base_url, ..cfg }, "").unwrap();
+        let mut game = Match { id: "VN2_42".into(), queue: 420, duration: 1800, ..Default::default() };
+        game.participants = vec![friend(1, 100, "MIDDLE")];
+        assert_eq!(client.enhance(&game, Lang::En, &[], &[]).await.unwrap(), "Friend 1 — t: ok");
+        received.join().unwrap()
+    }
+
+    #[tokio::test]
+    async fn opencode_gets_a_session_per_match_and_the_configured_output_limit() {
+        let sent = sent_request(crate::config::Llm { provider: "opencode".into(), max_tokens: Some(16_000), ..Default::default() }).await;
+        assert!(sent.contains("x-opencode-session: rift-recap-VN2_42\r\n"));
+        assert!(sent.contains(&format!("user-agent: {USER_AGENT}\r\n")));
+        assert!(sent.contains("\"max_tokens\":16000"));
+        let other = sent_request(crate::config::Llm::default()).await;
+        assert!(!other.contains("x-opencode-session"));
+        assert!(other.contains("\"max_tokens\":1500"));
     }
 }
